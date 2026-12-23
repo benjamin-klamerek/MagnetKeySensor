@@ -8,7 +8,12 @@
 #endif
 
 #define SENSOR_COUNT 4
+#define FIRMWARE_VERSION 1
+#if FIRMWARE_VERSION < 0 || FIRMWARE_VERSION > 65535
+#error "FIRMWARE_VERSION must fit in 16 bits"
+#endif
 #define REGISTER_SIZE (SENSOR_COUNT * 2)
+#define VERSION_REGISTER 0x10
 #define ADC_SAMPLES 8
 
 static volatile uint16_t measurements[SENSOR_COUNT] = {0};
@@ -158,6 +163,12 @@ static void send_i2c_byte(void)
     uint8_t value = 0xff;
     if (register_pointer < REGISTER_SIZE) {
         value = read_snapshot[register_pointer++];
+    } else if (register_pointer == VERSION_REGISTER) {
+        value = (uint8_t)(FIRMWARE_VERSION & 0xff);
+        ++register_pointer;
+    } else if (register_pointer == VERSION_REGISTER + 1) {
+        value = (uint8_t)(FIRMWARE_VERSION >> 8);
+        ++register_pointer;
     }
     I2C_SendData(I2C1, value);
 }
@@ -180,7 +191,9 @@ static void handle_i2c_interrupt(void)
 
     if (status & I2C_STAR1_RXNE) {
         uint8_t value = I2C_ReceiveData(I2C1);
-        if (expecting_pointer && value < REGISTER_SIZE) {
+        if (expecting_pointer &&
+            (value < REGISTER_SIZE || value == VERSION_REGISTER ||
+             value == VERSION_REGISTER + 1)) {
             register_pointer = value;
             expecting_pointer = 0;
         } else {

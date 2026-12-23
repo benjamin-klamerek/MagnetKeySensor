@@ -8,12 +8,14 @@ overkill, but it offers two advantages:
 - I2C addresses are configured in software, offering a wider range than a
   resistor-based selection while using less board space.
 
-This project contains two separate PlatformIO programs:
+This project contains three separate PlatformIO programs:
 
 - **Hall module:** a CH32V003J4M6 reads four analog Hall sensors through a
   74HC4052 multiplexer and exposes raw ADC measurements as an I2C slave.
 - **Example controller:** a classic Arduino Nano (ATmega328P) reads the module
   as an I2C master and prints the results over USB serial.
+- **Version example:** a separate Nano program reads and prints the module's
+  firmware version.
 
 The module does not interpret magnetic field strength or polarity. The ADC
 has 10-bit resolution; values range from 0 to 1023.
@@ -78,7 +80,8 @@ it. Valid addresses are `0x08` through `0x77`; reserved addresses are rejected
 at compile time. The SDK receives the address shifted left internally; the
 master uses the unshifted 7-bit address.
 
-The register is eight bytes, with each 16-bit ADC value in little-endian order:
+The register map contains the ADC readings and a separate firmware version.
+Each value is an unsigned 16-bit integer in little-endian order:
 
 | Register offset | Data |
 | --- | --- |
@@ -86,12 +89,22 @@ The register is eight bytes, with each 16-bit ADC value in little-endian order:
 | 2, 3 | Sensor 2: low byte, high byte |
 | 4, 5 | Sensor 3: low byte, high byte |
 | 6, 7 | Sensor 4: low byte, high byte |
+| `0x10`, `0x11` | Firmware version: low byte, high byte |
 
 To read a full scan, write the register pointer `0x00`, issue a repeated START,
-read exactly eight bytes, then NACK the last byte and send STOP. Reads beyond
-the register return `0xFF` instead of accessing memory outside the snapshot.
+read exactly eight bytes, then NACK the last byte and send STOP. To read the
+firmware version, write the register pointer `0x10`, issue a repeated START,
+read two bytes, then NACK and send STOP. Reconstruct the version as
+`low | (high << 8)`. The current version is the integer `FIRMWARE_VERSION`
+defined in `src/sensor.c`, initially 1. AI-assisted changes to that file must
+increment it as specified in `.github/copilot-instructions.md`.
+
+Reads beyond either contiguous region return `0xFF`; they do not skip the
+gap between the sensor and version registers.
 Writing a valid pointer followed by STOP also preserves the selected offset.
 Invalid pointer writes are rejected; STOP restores address acknowledgement.
+Older firmware does not implement the version register, so the version example
+requires a module flashed with firmware that supports it.
 
 The Nano example performs this transaction, checks for I2C errors, a short
 read or values outside 0..1023, and prints each value once per second. It
@@ -101,6 +114,8 @@ transaction, with a 2 ms pause and at most three attempts. Recovered errors
 are reported too; failed scans are not printed as valid measurements.
 Wire error `2` means **address NACK**, not an invalid register value.
 Reinitializing the Nano cannot release a line held low by another device.
+The separate version example uses the same timeout, retry and error-reporting
+approach and prints the version once per second.
 
 ## Build and upload
 
@@ -109,16 +124,18 @@ source filters keep the programs separate. The default environment is the
 CH32V003 module, so a plain `pio run` builds only that firmware.
 
 ```sh
-pio run -e genericCH32V003J4M6
-pio run -e arduino_nano
+pio run -e sensor
+pio run -e arduino_nano_exemple
+pio run -e arduino_nano_version
 ```
 
 Select the matching board and programmer before uploading:
 
 ```sh
-pio run -e genericCH32V003J4M6 -t upload
-pio run -e arduino_nano -t upload
-pio device monitor -e arduino_nano
+pio run -e sensor -t upload
+pio run -e arduino_nano_exemple -t upload
+pio run -e arduino_nano_version -t upload
+pio device monitor -e arduino_nano_version
 ```
 
 The module configuration uses the board's default WCH-Link upload method.
@@ -135,7 +152,7 @@ python test\host\test_firmware.py
 ```
 
 The tests compile the production I2C handlers, ADC averaging and Nano read
-routines with register/Wire mocks. They cover short and overlong reads,
+routines with register/Wire mocks. They cover version reads, short and overlong reads,
 snapshot consistency, normal final NACK, STOP/pointer preservation, invalid
 pointers, bus-error recovery, retry limits and rejection of invalid scans.
 These tests do not emulate electrical timing or replace hardware validation.

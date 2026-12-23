@@ -1,6 +1,7 @@
 """Run selected production routines against register/Wire mocks using MSVC."""
 
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
@@ -85,6 +86,7 @@ struct Attempt {
 struct MockWire {
     std::vector<Attempt> attempts;
     unsigned started = 0, current = 0, offset = 0, ended = 0;
+    uint8_t expected_pointer = 0, expected_size = 8;
     bool timeout = false;
     void begin() { offset = 0; }
     void end() { ++ended; }
@@ -100,14 +102,14 @@ struct MockWire {
         current = started++;
         assert(current < attempts.size());
     }
-    void write(uint8_t pointer) { assert(pointer == 0); }
+    void write(uint8_t pointer) { assert(pointer == expected_pointer); }
     uint8_t endTransmission(bool stop) {
         assert(!stop);
         timeout = attempts[current].write_timeout;
         return attempts[current].error;
     }
     uint8_t requestFrom(uint8_t address, uint8_t count, uint8_t stop) {
-        assert(address == 0x12 && count == 8 && stop);
+        assert(address == 0x12 && count == expected_size && stop);
         timeout = attempts[current].read_timeout;
         offset = 0;
         return attempts[current].count;
@@ -123,6 +125,17 @@ struct MockSerial {
 } Serial;
 void delay(unsigned long duration) { assert(duration == 2); }
 #define I2C_ADDRESS 0x12
+"""
+
+VERSION_MASTER_MOCKS = r"""
+}
+namespace version_master {
+using master::Attempt;
+using master::MockWire;
+using master::MockSerial;
+MockWire Wire;
+MockSerial Serial;
+void delay(unsigned long duration) { assert(duration == 2); }
 """
 
 TESTS = r"""
@@ -175,6 +188,21 @@ void test_reads() {
     event(I2C_STAR1_ADDR, true);
     event(I2C_STAR1_BTF, true);
     assert((sent == std::vector<uint8_t>{9, 2}));
+    event(I2C_STAR1_AF, true);
+    // The version register is separate from the eight-byte sensor snapshot.
+    sent.clear();
+    select(0x10);
+    event(I2C_STAR1_ADDR, true);
+    event(I2C_STAR1_BTF, true);
+    event(I2C_STAR1_BTF, true);
+    assert((sent == std::vector<uint8_t>{
+        uint8_t(FIRMWARE_VERSION & 0xff), uint8_t(FIRMWARE_VERSION >> 8), 0xff}));
+    event(I2C_STAR1_AF, true);
+    sent.clear();
+    select(0x11);
+    event(I2C_STAR1_STOPF);
+    event(I2C_STAR1_ADDR, true);
+    assert(sent.back() == uint8_t(FIRMWARE_VERSION >> 8));
     event(I2C_STAR1_AF, true);
     // Invalid pointer and a bus fault must not prevent the next valid read.
     select(8);
@@ -236,11 +264,44 @@ void test_retries() {
     assert(Serial.log.find("failed after 3 attempts") != std::string::npos);
 }
 }
+namespace version_master {
+void test_version() {
+    Attempt good, nack, short_read, timeout, write_timeout;
+    good.count = 2;
+    good.bytes = {0x34, 0x12};
+    nack.error = 2;
+    short_read.count = 1;
+    short_read.bytes = {0x34};
+    timeout.read_timeout = true;
+    write_timeout.write_timeout = true;
+    for (const Attempt &failure : {nack, short_read, timeout, write_timeout}) {
+        Wire = MockWire{};
+        Wire.expected_pointer = 0x10;
+        Wire.expected_size = 2;
+        Serial.log.clear();
+        Wire.attempts = {failure, good};
+        uint16_t version = 0;
+        assert(readVersion(version));
+        assert(version == 0x1234 && Wire.started == 2 && Wire.ended == 1);
+        assert(Serial.log.find("recovered") != std::string::npos);
+    }
+    Wire = MockWire{};
+    Wire.expected_pointer = 0x10;
+    Wire.expected_size = 2;
+    Serial.log.clear();
+    Wire.attempts = {nack, nack, nack};
+    uint16_t version = 99;
+    assert(!readVersion(version));
+    assert(version == 99 && Wire.started == 3 && Wire.ended == 3);
+    assert(Serial.log.find("failed after 3 attempts") != std::string::npos);
+}
+}
 int main() {
     slave::test_reads();
     slave::test_adc();
     master::test_retries();
-    std::cout << "PASS: slave transactions, ADC averaging, Nano retries\n";
+    version_master::test_version();
+    std::cout << "PASS: slave transactions, ADC averaging, Nano reads\n";
 }
 """
 
@@ -248,8 +309,9 @@ int main() {
 def main():
     if not shutil.which("cl"):
         raise SystemExit("Run from an MSVC Developer Command Prompt (cl required).")
-    slave = (ROOT / "src" / "main.c").read_text()
-    master = (ROOT / "src" / "nano" / "main.cpp").read_text()
+    slave = (ROOT / "src" / "sensor.c").read_text()
+    master = (ROOT / "src" / "nano" / "nano_example.cpp").read_text()
+    version_master = (ROOT / "src" / "nano" / "nano_version.cpp").read_text()
     source = MOCKS + slave[slave.index("#define SENSOR_COUNT"):slave.index("void NMI_Handler")]
     for signature in (
         "static uint16_t read_sensor",
@@ -258,17 +320,26 @@ def main():
         "static void handle_i2c_interrupt",
     ):
         source += "\n" + function(slave, signature)
-    source += "\n}\n#undef SENSOR_COUNT\n#undef REGISTER_SIZE\n"
+    source += "\n}\n#undef SENSOR_COUNT\n#undef REGISTER_SIZE\n#undef VERSION_REGISTER\n"
     source += MASTER_MOCKS + master[master.index("static const uint8_t SENSOR_COUNT"):master.index("void setup")]
+    source += VERSION_MASTER_MOCKS + version_master[version_master.index("static const uint8_t VERSION_REGISTER"):version_master.index("void setup")]
     source += TESTS
     with tempfile.TemporaryDirectory(prefix="magnetkey-tests-") as folder:
         path = Path(folder)
-        (path / "tests.cpp").write_text(source)
-        subprocess.run(
-            ["cl", "/nologo", "/EHsc", "/W4", "/WX", "tests.cpp", "/Fe:tests.exe"],
-            cwd=path, check=True,
+        multi_byte_source, replacements = re.subn(
+            r"(?m)^#define FIRMWARE_VERSION \d+$",
+            "#define FIRMWARE_VERSION 4660",
+            source,
         )
-        subprocess.run([str(path / "tests.exe")], cwd=path, check=True)
+        if replacements != 1:
+            raise SystemExit("Expected one integer FIRMWARE_VERSION definition.")
+        for variant in (source, multi_byte_source):
+            (path / "tests.cpp").write_text(variant)
+            subprocess.run(
+                ["cl", "/nologo", "/EHsc", "/W4", "/WX", "tests.cpp", "/Fe:tests.exe"],
+                cwd=path, check=True,
+            )
+            subprocess.run([str(path / "tests.exe")], cwd=path, check=True)
 
 
 if __name__ == "__main__":
