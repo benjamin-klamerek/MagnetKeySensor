@@ -1,94 +1,45 @@
 #include <Arduino.h>
 #include <Wire.h>
+#include <MagnetKeySensor.h>
 
 #ifndef I2C_ADDRESS
 #error "Define the 7-bit I2C_ADDRESS in platformio.ini"
-#elif I2C_ADDRESS < 0x08 || I2C_ADDRESS > 0x77
-#error "I2C_ADDRESS must be a 7-bit address from 0x08 to 0x77"
 #endif
 
-static const uint8_t VERSION_REGISTER = 0x10;
-static const uint8_t VERSION_SIZE = 2;
-static const uint8_t READ_ATTEMPTS = 3;
-
-static void initWire()
-{
-    Wire.begin();
-    Wire.setClock(100000);
-    Wire.setWireTimeout(25000, true);
-}
-
-static bool readVersionOnce(uint16_t &version)
-{
-    Wire.clearWireTimeoutFlag();
-    Wire.beginTransmission(I2C_ADDRESS);
-    Wire.write(VERSION_REGISTER);
-    uint8_t error = Wire.endTransmission(false);
-    if (Wire.getWireTimeoutFlag()) {
-        Serial.println(F("I2C register write timed out"));
-        return false;
-    }
-    if (error != 0) {
-        Serial.print(F("I2C register write failed: "));
-        Serial.println(error);
-        if (error == 2) {
-            Serial.println(F("Slave address not acknowledged"));
-        }
-        return false;
-    }
-
-    uint8_t count = Wire.requestFrom((uint8_t)I2C_ADDRESS, VERSION_SIZE, (uint8_t)true);
-    if (Wire.getWireTimeoutFlag()) {
-        Serial.println(F("I2C read timed out"));
-        return false;
-    }
-    if (count != VERSION_SIZE || Wire.available() != VERSION_SIZE) {
-        Serial.print(F("Incomplete I2C read, bytes received: "));
-        Serial.println(count);
-        return false;
-    }
-    int low = Wire.read();
-    int high = Wire.read();
-    if (low < 0 || high < 0) {
-        Serial.println(F("Missing I2C data byte"));
-        return false;
-    }
-    version = (uint16_t)((uint16_t)low | ((uint16_t)high << 8));
-    return true;
-}
-
-static bool readVersion(uint16_t &version)
-{
-    for (uint8_t attempt = 0; attempt < READ_ATTEMPTS; ++attempt) {
-        if (readVersionOnce(version)) {
-            if (attempt != 0) {
-                Serial.println(F("I2C communication recovered"));
-            }
-            return true;
-        }
-        Wire.end();
-        initWire();
-        if (attempt + 1 < READ_ATTEMPTS) {
-            delay(2);
-        }
-    }
-    Serial.println(F("I2C read failed after 3 attempts; check slave, wiring and pull-ups"));
-    return false;
-}
+MagnetKeySensor sensor(Wire, I2C_ADDRESS);
 
 void setup()
 {
     Serial.begin(115200);
-    initWire();
+    Wire.begin();
+    Wire.setClock(100000);
+    Wire.setWireTimeout(25000, false);
     delay(10);
 }
 
 void loop()
 {
     uint16_t version;
-    if (readVersion(version)) {
+    MagnetKeySensor::Error error = MagnetKeySensor::Error::Ok;
+    for (uint8_t attempt = 0; attempt < 3; ++attempt) {
+        error = sensor.readFirmwareVersion(version);
+        if (error == MagnetKeySensor::Error::Ok) {
+            if (attempt != 0) {
+                Serial.println(F("I2C communication recovered"));
+            }
+            break;
+        }
+        Serial.print(F("I2C read error: "));
+        Serial.println((uint8_t)error);
+        if (attempt < 2) {
+            delay(2);
+        }
+    }
+    if (error == MagnetKeySensor::Error::Ok) {
         Serial.print(F("Firmware version: "));
         Serial.println(version);
+    } else {
+        Serial.println(F("I2C read failed after 3 attempts; check slave, wiring and pull-ups"));
     }
     delay(1000);
 }

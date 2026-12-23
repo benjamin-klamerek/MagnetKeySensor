@@ -1,0 +1,10 @@
+{
+  "name": "MagnetKeySensor",
+  "version": "1.0.0",
+  "description": "Arduino I2C driver for the MagnetKeySensor module",
+  "frameworks": "arduino",
+  "platforms": "*",
+  "build": {
+    "srcDir": "lib/MagnetKeySensor/src"
+  }
+}

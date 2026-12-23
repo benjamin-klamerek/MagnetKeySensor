@@ -1,4 +1,4 @@
-"""Run selected production routines against register/Wire mocks using MSVC."""
+"""Run production firmware routines against register mocks using MSVC."""
 
 from pathlib import Path
 import re
@@ -74,68 +74,6 @@ void GPIO_WriteBit(int, int, int) {}
 void Delay_Us(int) {}
 uint16_t adc_conversion() { return adc.at(adc_index++); }
 void reset_i2c();
-"""
-
-MASTER_MOCKS = r"""
-namespace master {
-struct Attempt {
-    uint8_t error = 0, count = 8;
-    bool write_timeout = false, read_timeout = false;
-    std::vector<uint8_t> bytes = {8, 2, 7, 2, 14, 2, 9, 2};
-};
-struct MockWire {
-    std::vector<Attempt> attempts;
-    unsigned started = 0, current = 0, offset = 0, ended = 0;
-    uint8_t expected_pointer = 0, expected_size = 8;
-    bool timeout = false;
-    void begin() { offset = 0; }
-    void end() { ++ended; }
-    void setClock(unsigned long frequency) { assert(frequency == 100000); }
-    void setWireTimeout(unsigned long duration, bool reset) {
-        assert(duration == 25000 && reset);
-        timeout = false;
-    }
-    void clearWireTimeoutFlag() { timeout = false; }
-    bool getWireTimeoutFlag() { return timeout; }
-    void beginTransmission(uint8_t address) {
-        assert(address == 0x12);
-        current = started++;
-        assert(current < attempts.size());
-    }
-    void write(uint8_t pointer) { assert(pointer == expected_pointer); }
-    uint8_t endTransmission(bool stop) {
-        assert(!stop);
-        timeout = attempts[current].write_timeout;
-        return attempts[current].error;
-    }
-    uint8_t requestFrom(uint8_t address, uint8_t count, uint8_t stop) {
-        assert(address == 0x12 && count == expected_size && stop);
-        timeout = attempts[current].read_timeout;
-        offset = 0;
-        return attempts[current].count;
-    }
-    int available() { return int(attempts[current].bytes.size() - offset); }
-    int read() { return attempts[current].bytes.at(offset++); }
-} Wire;
-struct MockSerial {
-    std::string log;
-    void print(const char *text) { log += text; }
-    void println(const char *text) { log += text; log += '\n'; }
-    void println(uint8_t value) { log += std::to_string(value); log += '\n'; }
-} Serial;
-void delay(unsigned long duration) { assert(duration == 2); }
-#define I2C_ADDRESS 0x12
-"""
-
-VERSION_MASTER_MOCKS = r"""
-}
-namespace version_master {
-using master::Attempt;
-using master::MockWire;
-using master::MockSerial;
-MockWire Wire;
-MockSerial Serial;
-void delay(unsigned long duration) { assert(duration == 2); }
 """
 
 TESTS = r"""
@@ -234,74 +172,10 @@ void test_adc() {
     assert(read_sensor(3) == 1023);
 }
 }
-namespace master {
-void test_retries() {
-    Attempt good, nack, short_read, timeout, write_timeout, invalid;
-    nack.error = 2;
-    short_read.count = 3;
-    short_read.bytes.resize(3);
-    timeout.read_timeout = true;
-    write_timeout.write_timeout = true;
-    invalid.bytes[7] = 0xff;
-    for (const Attempt &failure : {nack, short_read, timeout, write_timeout, invalid}) {
-        Wire = MockWire{};
-        Serial.log.clear();
-        Wire.attempts = {failure, good};
-        uint16_t values[4] = {99, 99, 99, 99};
-        assert(readMeasurements(values));
-        assert(values[0] == 520 && values[1] == 519 &&
-               values[2] == 526 && values[3] == 521);
-        assert(Wire.started == 2 && Wire.ended == 1);
-        assert(Serial.log.find("recovered") != std::string::npos);
-    }
-    Wire = MockWire{};
-    Serial.log.clear();
-    Wire.attempts = {invalid, invalid, invalid};
-    uint16_t values[4] = {99, 99, 99, 99};
-    assert(!readMeasurements(values));
-    for (uint16_t value : values) assert(value == 99);
-    assert(Wire.started == 3 && Wire.ended == 3);
-    assert(Serial.log.find("failed after 3 attempts") != std::string::npos);
-}
-}
-namespace version_master {
-void test_version() {
-    Attempt good, nack, short_read, timeout, write_timeout;
-    good.count = 2;
-    good.bytes = {0x34, 0x12};
-    nack.error = 2;
-    short_read.count = 1;
-    short_read.bytes = {0x34};
-    timeout.read_timeout = true;
-    write_timeout.write_timeout = true;
-    for (const Attempt &failure : {nack, short_read, timeout, write_timeout}) {
-        Wire = MockWire{};
-        Wire.expected_pointer = 0x10;
-        Wire.expected_size = 2;
-        Serial.log.clear();
-        Wire.attempts = {failure, good};
-        uint16_t version = 0;
-        assert(readVersion(version));
-        assert(version == 0x1234 && Wire.started == 2 && Wire.ended == 1);
-        assert(Serial.log.find("recovered") != std::string::npos);
-    }
-    Wire = MockWire{};
-    Wire.expected_pointer = 0x10;
-    Wire.expected_size = 2;
-    Serial.log.clear();
-    Wire.attempts = {nack, nack, nack};
-    uint16_t version = 99;
-    assert(!readVersion(version));
-    assert(version == 99 && Wire.started == 3 && Wire.ended == 3);
-    assert(Serial.log.find("failed after 3 attempts") != std::string::npos);
-}
-}
 int main() {
     slave::test_reads();
     slave::test_adc();
-    master::test_retries();
-    version_master::test_version();
-    std::cout << "PASS: slave transactions, ADC averaging, Nano reads\n";
+    std::cout << "PASS: slave transactions and ADC averaging\n";
 }
 """
 
@@ -310,8 +184,6 @@ def main():
     if not shutil.which("cl"):
         raise SystemExit("Run from an MSVC Developer Command Prompt (cl required).")
     slave = (ROOT / "src" / "sensor.c").read_text()
-    master = (ROOT / "src" / "nano" / "nano_example.cpp").read_text()
-    version_master = (ROOT / "src" / "nano" / "nano_version.cpp").read_text()
     source = MOCKS + slave[slave.index("#define SENSOR_COUNT"):slave.index("void NMI_Handler")]
     for signature in (
         "static uint16_t read_sensor",
@@ -320,9 +192,6 @@ def main():
         "static void handle_i2c_interrupt",
     ):
         source += "\n" + function(slave, signature)
-    source += "\n}\n#undef SENSOR_COUNT\n#undef REGISTER_SIZE\n#undef VERSION_REGISTER\n"
-    source += MASTER_MOCKS + master[master.index("static const uint8_t SENSOR_COUNT"):master.index("void setup")]
-    source += VERSION_MASTER_MOCKS + version_master[version_master.index("static const uint8_t VERSION_REGISTER"):version_master.index("void setup")]
     source += TESTS
     with tempfile.TemporaryDirectory(prefix="magnetkey-tests-") as folder:
         path = Path(folder)

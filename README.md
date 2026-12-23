@@ -8,7 +8,8 @@ overkill, but it offers two advantages:
 - I2C addresses are configured in software, offering a wider range than a
   resistor-based selection while using less board space.
 
-This project contains three separate PlatformIO programs:
+This project contains an Arduino-compatible library and three separate
+PlatformIO programs:
 
 - **Hall module:** a CH32V003J4M6 reads four analog Hall sensors through a
   74HC4052 multiplexer and exposes raw ADC measurements as an I2C slave.
@@ -75,10 +76,11 @@ peripheral so a subsequent transaction can start cleanly.
 ## I2C protocol
 
 The default 7-bit address is `0x12`, at 100 kHz. Set `I2C_ADDRESS` in the
-shared `build_flags` in `platformio.ini` and rebuild both programs to change
-it. Valid addresses are `0x08` through `0x77`; reserved addresses are rejected
-at compile time. The SDK receives the address shifted left internally; the
-master uses the unshifted 7-bit address.
+shared `build_flags` in `platformio.ini` when building the module and its Nano
+examples. Valid addresses are `0x08` through `0x77`. The module rejects reserved
+addresses at compile time; the library reports them as `InvalidAddress`. The SDK
+receives the address shifted left internally; the master uses the unshifted
+7-bit address.
 
 The register map contains the ADC readings and a separate firmware version.
 Each value is an unsigned 16-bit integer in little-endian order:
@@ -106,16 +108,85 @@ Invalid pointer writes are rejected; STOP restores address acknowledgement.
 Older firmware does not implement the version register, so the version example
 requires a module flashed with firmware that supports it.
 
-The Nano example performs this transaction, checks for I2C errors, a short
-read or values outside 0..1023, and prints each value once per second. It
-enables a 25 ms Wire timeout. On failure it reports the cause, reinitializes
-its I2C peripheral at 100 kHz, and retries the entire pointer-write/read
-transaction, with a 2 ms pause and at most three attempts. Recovered errors
-are reported too; failed scans are not printed as valid measurements.
-Wire error `2` means **address NACK**, not an invalid register value.
-Reinitializing the Nano cannot release a line held low by another device.
-The separate version example uses the same timeout, retry and error-reporting
-approach and prints the version once per second.
+## Arduino library
+
+The root `library.json` exports the driver for PlatformIO. After publishing
+this repository, add its actual Git URL to another project's `platformio.ini`:
+
+```ini
+lib_deps =
+    https://github.com/MonCompte/XXXX.git
+```
+
+The URL above is only an example. For Arduino IDE, copy the
+`lib/MagnetKeySensor` directory into the sketchbook's `libraries` directory.
+The library uses the Arduino framework and `Wire` on Arduino and ESP32.
+
+```cpp
+#include <Wire.h>
+#include <MagnetKeySensor.h>
+
+MagnetKeySensor sensor(Wire, 0x12);
+MagnetKeySensor otherSensor(Wire, 0x13);
+
+void setup() {
+    Serial.begin(115200);
+    Wire.begin();               // On ESP32, Wire.begin(sda, scl) can be used.
+    Wire.setClock(100000);
+}
+
+void loop() {
+    MagnetKeySensor::Measurements scan;
+    MagnetKeySensor::Error error = sensor.readMeasurements(scan);
+    if (error == MagnetKeySensor::Error::Ok) {
+        for (uint8_t i = 0; i < MagnetKeySensor::SENSOR_COUNT; ++i) {
+            Serial.println(scan.values[i]);
+        }
+    } else {
+        Serial.print("Sensor read error: ");
+        Serial.println(static_cast<uint8_t>(error));
+    }
+
+    uint16_t version;
+    error = otherSensor.readFirmwareVersion(version);
+    if (error == MagnetKeySensor::Error::Ok) {
+        Serial.println(version);
+    } else {
+        Serial.print("Version read error: ");
+        Serial.println(static_cast<uint8_t>(error));
+    }
+    delay(1000);
+}
+```
+
+The constructor accepts a `TwoWire&` and an unshifted address; both default to
+`Wire` and `0x12`. Each instance keeps its own address and bus. For several
+modules on one bus, flash each module separately with a distinct `I2C_ADDRESS`
+before connecting them together. The library cannot change a module's address.
+Separate buses may reuse an address.
+
+Initialize and configure the bus in the application before reading. The library
+does not call `begin`, `end`, `setClock` or configure timeouts, retry, reset the
+bus, or print to Serial. The application owns timeout and recovery policy;
+some Wire implementations may block without a configured timeout. The module
+is configured for 100 kHz. Do not interleave transactions on the same Wire bus:
+applications using tasks or interrupts must serialize access with other bus
+users, including the complete pointer-write/read sequence.
+
+Each call returns `Error::Ok`, `InvalidAddress`, `WriteFailed`, `AddressNack`,
+`DataNack`, `Timeout`, `TransmissionFailed`, `ShortRead`, or
+`InvalidMeasurement`. `Timeout` corresponds to Wire transmission status 5;
+depending on the core, a read timeout may instead appear as `ShortRead` or a
+generic transmission failure. Wire status 2 is an address NACK, not an invalid
+register value. The output is unchanged on failure. Scan values outside
+0..1023 are rejected. The version is an unrestricted 16-bit value; a successful
+read alone cannot prove that older firmware implements the version register.
+
+Both Nano examples configure Wire with a 25 ms timeout, report failures and
+retry up to three times with a 2 ms pause, without resetting the shared bus.
+They print only successful reads, once per second. Hardware recovery may require
+application-specific intervention; restarting the master cannot release a line
+held low by another device.
 
 ## Build and upload
 
@@ -149,12 +220,14 @@ From an MSVC Developer Command Prompt with Python available, run:
 
 ```sh
 python test\host\test_firmware.py
+python test\host\test_library.py
 ```
 
-The tests compile the production I2C handlers, ADC averaging and Nano read
-routines with register/Wire mocks. They cover version reads, short and overlong reads,
+The tests compile the production I2C handlers, ADC averaging and library with
+register/Wire mocks. They cover version reads, short and overlong reads,
 snapshot consistency, normal final NACK, STOP/pointer preservation, invalid
-pointers, bus-error recovery, retry limits and rejection of invalid scans.
+pointers, bus-error recovery, multiple buses and addresses, communication errors
+and rejection of invalid scans.
 These tests do not emulate electrical timing or replace hardware validation.
 
 WCH references: [CH32V003 documentation](https://github.com/openwch/ch32v003/tree/main/Datasheet),
